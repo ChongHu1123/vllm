@@ -1686,7 +1686,7 @@ class UMBPStoreConnectorScheduler:
                 return {"status": "APPLIED", "instance": instances.open(epoch)}
             context = instances.revision(instance, revision)
             if context is not None and operation == "retry_replace":
-                if runtime.retention_busy:
+                if runtime.retention_busy and instances.has_retry(context):
                     return {"status": "BUSY"}
                 pending = instances.take_retry(context)
                 if pending is None:

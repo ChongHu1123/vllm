@@ -32,13 +32,22 @@ class RetentionInstances:
             del self._pending[next(iter(self._pending))]
         self._pending[context] = (deadline, tuple(keys), lease_ms)
 
+    def has_retry(self, context: tuple[str, str, str, int]) -> bool:
+        entry = self._pending.get(context)
+        if entry is None:
+            return False
+        if entry[0] <= time.monotonic():
+            del self._pending[context]
+            return False
+        return True
+
     def take_retry(
         self, context: tuple[str, str, str, int]
     ) -> tuple[tuple[str, ...], int] | None:
-        entry = self._pending.pop(context, None)
-        if entry is None or entry[0] <= time.monotonic():
+        if not self.has_retry(context):
             return None
-        return entry[1], entry[2]
+        _, keys, lease_ms = self._pending.pop(context)
+        return keys, lease_ms
 
     def forget_through(self, context: tuple[str, str, str, int]) -> None:
         for old in tuple(self._pending):

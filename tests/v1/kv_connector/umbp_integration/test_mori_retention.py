@@ -165,9 +165,19 @@ def test_retention_at_local_prefix_hit(tmp_path, monkeypatch, enabled):
             with monkeypatch.context() as ctx:
                 ctx.setattr(handle, "replace_context", lose_reply)
                 assert finish(hit) == {"status": "UNAVAILABLE", "key_count": 8}
+                with monkeypatch.context() as occupied:
+                    occupied.setattr(type(handle), "retention_busy", True)
+                    assert scheduler.retention_control(
+                        "retry_replace", instance, 1
+                    ) == {"status": "BUSY"}
+                    assert scheduler.retention_control(
+                        "retry_replace", instance, 2
+                    ) == {"status": "NO_PENDING_REPLACE"}
+                    assert len(calls) == 1
                 assert scheduler.retention_control("retry_replace", instance, 1) == {
                     "status": "DUPLICATE"
                 }
+                ctx.setattr(type(handle), "retention_busy", True)
                 assert scheduler.retention_control("retry_replace", instance, 1) == {
                     "status": "NO_PENDING_REPLACE"
                 }
@@ -298,6 +308,7 @@ def test_uncertain_replace_replay_bounds(monkeypatch):
     for context in addresses:
         instances.remember(context, keys, 60_000, now)
     keys.clear()
+    assert not instances.has_retry(addresses[0])
     assert instances.take_retry(addresses[0]) is None
     instances.remember(addresses[1], ["other-decode"], 20_000, now)
     assert instances.take_retry(addresses[1]) == (("original-decode",), 60_000)
@@ -305,6 +316,7 @@ def test_uncertain_replace_replay_bounds(monkeypatch):
     short = ("owner", "adapter", "short", 2)
     instances.remember(short, [], 1000, now)
     now += 1
+    assert not instances.has_retry(short)
     assert instances.take_retry(short) is None
     now += 29
     assert instances.take_retry(addresses[-1]) is None
