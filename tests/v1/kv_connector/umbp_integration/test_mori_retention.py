@@ -25,6 +25,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.umbp.runtime import (
     StandaloneRuntime,
     UMBPRuntimeConfig,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.umbp.runtime.standalone import (
+    _StandaloneSchedulerHandle,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.umbp.scheduler import (
     UMBPStoreConnectorScheduler,
 )
@@ -102,6 +105,8 @@ def test_retention_at_local_prefix_hit(tmp_path, monkeypatch, enabled):
                     }
             instance = opened["instance"]
             assert opened["status"] == "APPLIED"
+            assert isinstance(handle, _StandaloneSchedulerHandle)
+            assert scheduler._retention_instances is not None
 
             init_none_hash(sha256)
             hasher = get_request_block_hasher(16, sha256, 0)
@@ -149,6 +154,7 @@ def test_retention_at_local_prefix_hit(tmp_path, monkeypatch, enabled):
                 req.num_computed_tokens = 33
                 req.status = RequestStatus.FINISHED_LENGTH_CAPPED
                 _, result = scheduler.request_finished(req, ids)
+                assert result is not None
                 return result["umbp_retention"]
 
             replace = handle.replace_context
@@ -238,11 +244,13 @@ def test_retention_at_local_prefix_hit(tmp_path, monkeypatch, enabled):
             short.num_computed_tokens = 1
             short.status = RequestStatus.FINISHED_LENGTH_CAPPED
             _, result = scheduler.request_finished(short, ([], []))
+            assert result is not None
             assert result["umbp_retention"] == {"status": "APPLIED", "key_count": 0}
             over = request("over-limit", 3, reopened)
             over.kv_transfer_params["umbp_retention"]["lease_ms"] = 3_600_001
             assert finish(over)["status"] == "LIMIT"
             _, result = scheduler.request_finished(short, ([], []))
+            assert result is not None
             assert result["umbp_retention"]["status"] == "DUPLICATE"
             assert handle.clear()
             assert (
