@@ -195,11 +195,11 @@ if opened["status"] == "APPLIED":
 A runnable two-turn caller is included. Start the standalone owner as described
 above, then run this from the vLLM checkout with the same socket address.
 
-~~~bash
+```bash
 VLLM_ENABLE_V1_MULTIPROCESSING=1 python examples/features/automatic_prefix_caching/umbp_branch.py \
   --model /path/to/Qwen3-0.6B/snapshot --endpoint unix:///tmp/umbp.grpc.sock \
   --tensor-parallel-size 2 --prompt "First complete turn" --prompt "Second complete turn"
-~~~
+```
 
 Open discovers capability v1 and issues an instance bound to the scheduler and
 owner epochs. Each turn travels through the same LLM's normal generate path.
