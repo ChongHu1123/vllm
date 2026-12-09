@@ -1024,6 +1024,26 @@ def test_lookup_without_a_reply_is_unavailable_until_the_server_answers(
         handle.close()
 
 
+def test_plain_lookup_while_retention_is_unanswered(server, monkeypatch):
+    handle = _runtime(lookup_timeout_ms=100).create_scheduler_handle(
+        "ns", RankTopology(), None
+    )
+    client = server.clients[0]
+    release = threading.Event()
+    for method in ("get_lifetime_capabilities", "replace_context", "end_context"):
+        monkeypatch.setattr(client, method, release.wait, raising=False)
+    server.objects["resident"] = b"x"
+    try:
+        with pytest.raises(TimeoutError):
+            handle.retention_owner_epoch()
+        assert handle.retention_busy
+        assert handle.lookup(["resident", "missing"]) == [True, False]
+        assert handle.retention_busy
+    finally:
+        release.set()
+        handle.close()
+
+
 def test_clear_without_a_reply_reports_false(server, monkeypatch):
     handle = _runtime(lookup_timeout_ms=50).create_scheduler_handle(
         "ns", RankTopology(), None

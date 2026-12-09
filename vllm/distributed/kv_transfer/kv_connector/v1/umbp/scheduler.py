@@ -1684,10 +1684,23 @@ class UMBPStoreConnectorScheduler:
                 if epoch is None:
                     return {"status": "UNSUPPORTED"}
                 return {"status": "APPLIED", "instance": instances.open(epoch)}
-            if operation == "end":
-                context = instances.revision(instance, revision)
-                if context is not None:
-                    return {"status": runtime.end_context(context)}
+            context = instances.revision(instance, revision)
+            if context is not None and operation == "retry_replace":
+                if runtime.retention_busy:
+                    return {"status": "BUSY"}
+                pending = instances.take_retry(context)
+                if pending is None:
+                    return {"status": "NO_PENDING_REPLACE"}
+                keys, lease_ms = pending
+                status = runtime.replace_context(context, list(keys), lease_ms)
+                if status in ("APPLIED", "DUPLICATE"):
+                    instances.forget_through(context)
+                return {"status": status}
+            if context is not None and operation == "end":
+                status = runtime.end_context(context)
+                if status in ("APPLIED", "DUPLICATE", "ENDED", "STALE_EPOCH"):
+                    instances.forget_through(context)
+                return {"status": status}
         except (RuntimeError, TimeoutError) as exc:
             logger.warning("UMBP retention %s failed: %s", operation, exc)
             return {"status": "UNAVAILABLE"}
@@ -1728,7 +1741,9 @@ class UMBPStoreConnectorScheduler:
         token_limit = min(
             completed,
             request.num_tokens - self.num_hash_lookahead_tokens,
-            request.num_tokens if self.save_decode_cache else request.num_prompt_tokens,
+            request.num_tokens
+            if self.lazy_offload or self.save_decode_cache
+            else request.num_prompt_tokens,
         )
         keys: list[str] = []
         for group_id in self._retention_groups:
@@ -1751,11 +1766,16 @@ class UMBPStoreConnectorScheduler:
                 keys.extend(_rank_keys(codec, self.topology, block_hash, group_id))
 
         keys = list(dict.fromkeys(keys))
+        started = time.monotonic()
         try:
             status = runtime.replace_context(context, keys, lease_ms)
         except (RuntimeError, TimeoutError) as exc:
             logger.warning("UMBP retention ReplaceContext failed: %s", exc)
             status = "UNAVAILABLE"
+        if status == "UNAVAILABLE":
+            instances.remember(context, keys, lease_ms, started)
+        elif status in ("APPLIED", "DUPLICATE"):
+            instances.forget_through(context)
         return {"status": status, "key_count": len(keys)}
 
     def _register_finished_lookahead_save(

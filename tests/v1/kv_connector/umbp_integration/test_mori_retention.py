@@ -151,7 +151,27 @@ def test_retention_at_local_prefix_hit(tmp_path, monkeypatch, enabled):
                 _, result = scheduler.request_finished(req, ids)
                 return result["umbp_retention"]
 
-            assert finish(hit) == {"status": "APPLIED", "key_count": 8}
+            replace = handle.replace_context
+            calls = []
+
+            def lose_reply(context, keys, lease_ms):
+                calls.append((context, tuple(keys), lease_ms))
+                status = replace(context, keys, lease_ms)
+                if len(calls) == 1:
+                    assert status == "APPLIED"
+                    raise TimeoutError("reply lost after commit")
+                return status
+
+            with monkeypatch.context() as ctx:
+                ctx.setattr(handle, "replace_context", lose_reply)
+                assert finish(hit) == {"status": "UNAVAILABLE", "key_count": 8}
+                assert scheduler.retention_control("retry_replace", instance, 1) == {
+                    "status": "DUPLICATE"
+                }
+                assert scheduler.retention_control("retry_replace", instance, 1) == {
+                    "status": "NO_PENDING_REPLACE"
+                }
+            assert len(calls) == 2 and calls[0] == calls[1]
             assert handle.lookup(expected_keys) == [False] * 8
             identity = scheduler._retention_instances.revision(instance, 1)
             assert (
@@ -243,3 +263,48 @@ def test_local_caller_rejects_ambiguous_engine(dp_size, managed):
     with pytest.raises(ValueError, match="one local synchronous EngineCore"):
         UMBPRetentionCaller(llm)
     core.call_utility.assert_not_called()
+
+
+def test_caller_rejects_fanout_before_generation():
+    from vllm.distributed.kv_transfer.kv_connector.v1.umbp.caller import (
+        UMBPRetentionCaller,
+    )
+    from vllm.v1.engine.core_client import SyncMPClient
+
+    llm = Mock()
+    llm.llm_engine.vllm_config.parallel_config.data_parallel_size = 1
+    core = Mock(spec=SyncMPClient)
+    core.engine_ranks_managed = [0]
+    llm.llm_engine.engine_core = core
+    caller = UMBPRetentionCaller(llm)
+    for prompt, n in (("prompt", 2), (["first", "second"], 1)):
+        with pytest.raises(ValueError, match="one prompt and one sample"):
+            caller.generate(prompt, SamplingParams(n=n, max_tokens=32), "i", 1, 1000)
+    llm.generate.assert_not_called()
+    caller.retry_replace("i", 1)
+    core.call_utility.assert_called_once_with(
+        "umbp_retention_control", "retry_replace", "i", 1
+    )
+
+
+def test_uncertain_replace_replay_bounds(monkeypatch):
+    from vllm.distributed.kv_transfer.kv_connector.v1.umbp import retention
+
+    now = 100.0
+    monkeypatch.setattr(retention, "time", SimpleNamespace(monotonic=lambda: now))
+    instances = retention.RetentionInstances()
+    addresses = [("owner", "adapter", str(i), 1) for i in range(33)]
+    keys = ["original-decode"]
+    for context in addresses:
+        instances.remember(context, keys, 60_000, now)
+    keys.clear()
+    assert instances.take_retry(addresses[0]) is None
+    instances.remember(addresses[1], ["other-decode"], 20_000, now)
+    assert instances.take_retry(addresses[1]) == (("original-decode",), 60_000)
+    assert instances.take_retry(addresses[1]) is None
+    short = ("owner", "adapter", "short", 2)
+    instances.remember(short, [], 1000, now)
+    now += 1
+    assert instances.take_retry(short) is None
+    now += 29
+    assert instances.take_retry(addresses[-1]) is None

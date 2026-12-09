@@ -150,6 +150,7 @@ def test_soft_retention_on_gpu_prefix_hit(umbp_llm):
     from vllm.distributed.kv_transfer.kv_connector.v1.umbp.caller import (
         UMBPRetentionCaller,
     )
+    from vllm.exceptions import VLLMValidationError
 
     caller = UMBPRetentionCaller(umbp_llm)
     opened = caller.open()
@@ -171,6 +172,15 @@ def test_soft_retention_on_gpu_prefix_hit(umbp_llm):
 
     block_size = umbp_llm.llm_engine.vllm_config.cache_config.block_size
     prompt = _prompt(0, 4 * block_size + 1)
+    retention = {
+        "kv_transfer_params": {
+            "umbp_retention": {"instance": instance, "revision": 1, "lease_ms": 60_000}
+        }
+    }
+    for prompts, n in ((prompt, 2), ([prompt, _prompt(1, block_size)], 1)):
+        params = SamplingParams(n=n, max_tokens=block_size + 1, extra_args=retention)
+        with pytest.raises(VLLMValidationError, match="UMBP retention requires one"):
+            umbp_llm.generate(prompts, params, use_tqdm=False)
     cold_params = SamplingParams(temperature=0, max_tokens=1, ignore_eos=True)
     cold = umbp_llm.generate(prompt, cold_params, use_tqdm=False)[0]
     assert cold.num_cached_tokens == 0

@@ -208,8 +208,14 @@ On successful completion the connector sends the complete canonical object keys
 for all computed FULL blocks, including local hits, across the participating
 groups and ranks. An empty complete snapshot clears the previous set.
 `INCOMPLETE` preserves the previous snapshot and deadline. A higher complete
-revision renews the lease. On an uncertain outcome retry the original revision
-and payload. `DUPLICATE` preserves the original deadline.
+revision renews the lease. Submit one prompt with one sample for each revision.
+After an uncertain Replace, call `caller.retry_replace(instance, revision)`
+on the original EngineCore. It resends the captured keys and lease once.
+`DUPLICATE` preserves the owner's deadline. `BUSY` means the control lane
+is still occupied and the retry remains available. The scheduler keeps at
+most the 32 most recent uncertain snapshots, for up to 30 seconds and within
+the requested lease. `NO_PENDING_REPLACE` means the retry is unavailable.
+Use a higher revision for a new generation or End.
 
 Open and independent End use the local SyncMPClient utility channel to that
 single EngineCore. Keep the caller as the address of the instance. TP on one

@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 
 from vllm.inputs import PromptType
 from vllm.outputs import RequestOutput
+from vllm.renderers.inputs.preprocess import prompt_to_seq
 from vllm.sampling_params import SamplingParams
 from vllm.v1.engine.core_client import SyncMPClient
 
@@ -39,6 +40,10 @@ class UMBPRetentionCaller:
         revision: int,
         lease_ms: int,
     ) -> RequestOutput:
+        if params.n != 1 or len(prompt_to_seq(prompt)) != 1:
+            raise ValueError(
+                "UMBP retention requires one prompt and one sample per revision"
+            )
         turn = params.clone()
         extra = dict(turn.extra_args or {})
         transfer = dict(extra.get("kv_transfer_params") or {})
@@ -49,6 +54,11 @@ class UMBPRetentionCaller:
         }
         turn.extra_args = {**extra, "kv_transfer_params": transfer}
         return self._llm.generate(prompt, turn, use_tqdm=False)[0]
+
+    def retry_replace(self, instance: str, revision: int) -> dict[str, str]:
+        return self._core.call_utility(
+            "umbp_retention_control", "retry_replace", instance, revision
+        )
 
     def end(self, instance: str, revision: int) -> dict[str, str]:
         return self._core.call_utility(
