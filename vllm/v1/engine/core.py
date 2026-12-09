@@ -968,6 +968,15 @@ class EngineCore:
             reset_running_requests, reset_connector
         )
 
+    def umbp_retention_control(
+        self, operation: str, instance: str = "", revision: int = 0
+    ) -> dict[str, str]:
+        connector = self.scheduler.get_kv_connector()
+        control = getattr(connector, "umbp_retention_control", None)
+        if control is None:
+            return {"status": "UNSUPPORTED"}
+        return control(operation, instance, revision)
+
     def reset_encoder_cache(self) -> None:
         """Reset the encoder cache to invalidate all cached encoder outputs.
 

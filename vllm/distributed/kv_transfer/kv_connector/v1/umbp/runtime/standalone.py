@@ -268,6 +268,33 @@ class _StandaloneSchedulerHandle(UMBPSchedulerHandle):
             return [None] * len(keys)
         return result
 
+    def retention_owner_epoch(self) -> str | None:
+        if not all(
+            callable(getattr(self._client, method, None))
+            for method in (
+                "get_lifetime_capabilities",
+                "replace_context",
+                "end_context",
+            )
+        ):
+            return None
+        caps = self._call("get_lifetime_capabilities")
+        return caps.owner_epoch if caps.version == 1 else None
+
+    def replace_context(
+        self, revision: tuple[str, str, str, int], keys: list[str], lease_ms: int
+    ) -> str:
+        from mori.umbp import ContextRevision
+
+        return self._call(
+            "replace_context", ContextRevision(*revision), keys, lease_ms
+        ).name
+
+    def end_context(self, revision: tuple[str, str, str, int]) -> str:
+        from mori.umbp import ContextRevision
+
+        return self._call("end_context", ContextRevision(*revision)).name
+
     def clear(self) -> bool:
         try:
             cleared = bool(self._call("clear"))

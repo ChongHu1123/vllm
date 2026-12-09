@@ -39,6 +39,10 @@ def umbp_llm(vllm_runner, socket_dir, tmp_path, monkeypatch, request):
     """
     options = {"capacity_bytes": 1 << 30, **getattr(request, "param", {})}
     runner_kwargs = {"enforce_eager": True, **options.pop("runner", {})}
+    if options.pop("soft_retention", False):
+        monkeypatch.setenv("UMBP_SOFT_RETENTION", "1")
+        monkeypatch.setenv("UMBP_STANDALONE_METRICS_PORT", "0")
+        monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "1")
     monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
     with contextlib.ExitStack() as stack:
@@ -116,6 +120,89 @@ def _external_tokens(llm) -> int:
         for metric in llm.get_metrics()
         if metric.name == "vllm:prompt_tokens_by_source"
         and metric.labels.get("source") == "external_kv_transfer"
+    )
+
+
+@pytest.mark.parametrize(
+    "umbp_llm",
+    [
+        pytest.param(
+            {
+                "standalone": True,
+                "soft_retention": True,
+                "lazy_offload": True,
+                "lazy_offload_max_blocks": 128,
+                "runner": {
+                    "tensor_parallel_size": 2,
+                    "distributed_executor_backend": "mp",
+                    "num_gpu_blocks_override": 128,
+                    "max_model_len": 512,
+                    "gpu_memory_utilization": 0.25,
+                },
+            },
+            id="tp2",
+            marks=multi_gpu_marks(num_gpus=2),
+        )
+    ],
+    indirect=True,
+)
+def test_soft_retention_on_gpu_prefix_hit(umbp_llm):
+    from vllm.distributed.kv_transfer.kv_connector.v1.umbp.caller import (
+        UMBPRetentionCaller,
+    )
+
+    caller = UMBPRetentionCaller(umbp_llm)
+    opened = caller.open()
+    assert opened["status"] == "APPLIED", opened
+    instance = opened["instance"]
+
+    def transfer_counts():
+        return {
+            (metric.name, metric.labels["operation"]): metric.value
+            for metric in umbp_llm.get_metrics()
+            if metric.name
+            in {
+                "vllm:umbp_transfer_submitted",
+                "vllm:umbp_transfer_completed",
+                "vllm:umbp_transfer_failed",
+                "vllm:umbp_transfer_bytes",
+            }
+        }
+
+    block_size = umbp_llm.llm_engine.vllm_config.cache_config.block_size
+    prompt = _prompt(0, 4 * block_size + 1)
+    cold_params = SamplingParams(temperature=0, max_tokens=1, ignore_eos=True)
+    cold = umbp_llm.generate(prompt, cold_params, use_tqdm=False)[0]
+    assert cold.num_cached_tokens == 0
+    # The lazy scan covers the whole test pool, so the warm-up publishes the
+    # prefix while it stays on GPU. The replay should reuse that published KV.
+    deadline = time.monotonic() + 30
+    while True:
+        before = transfer_counts()
+        if before.get(("vllm:umbp_transfer_completed", "store"), 0) == 8:
+            break
+        assert time.monotonic() < deadline, f"warm-up did not publish 8 keys: {before}"
+        umbp_llm.generate(_prompt(1, 1), cold_params, use_tqdm=False)
+    assert before["vllm:umbp_transfer_submitted", "store"] == 8
+    assert before["vllm:umbp_transfer_bytes", "store"] > 0
+    before_external = _external_tokens(umbp_llm)
+    hot = caller.generate(prompt, cold_params, instance, revision=1, lease_ms=60_000)
+    assert cold_params.extra_args is None
+    assert hot.num_cached_tokens == 4 * block_size
+    assert hot.kv_transfer_params["umbp_retention"] == {
+        "status": "APPLIED",
+        "key_count": 8,
+    }
+    assert caller.end(instance, 2) == {"status": "APPLIED"}
+    assert caller.end(instance, 2) == {"status": "DUPLICATE"}
+    # Drain outstanding connector work before checking transfer counters.
+    _reset_gpu_prefix_cache(umbp_llm)
+    umbp_llm.generate(_prompt(1, 1), cold_params, use_tqdm=False)
+    assert _external_tokens(umbp_llm) == before_external
+    assert transfer_counts() == before
+    print(
+        f"TP=2 local_hit={hot.num_cached_tokens} L3 transfer deltas=0 "
+        "Replace=APPLIED (8 keys) End=APPLIED, retry=DUPLICATE"
     )
 
 

@@ -297,6 +297,12 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_scheduler is not None
         return self.connector_scheduler.request_finished(request, (block_ids,))
 
+    def umbp_retention_control(
+        self, operation: str, instance: str = "", revision: int = 0
+    ) -> dict[str, str]:
+        assert self.connector_scheduler is not None
+        return self.connector_scheduler.retention_control(operation, instance, revision)
+
     def request_finished_all_groups(
         self,
         request: Request,

@@ -247,6 +247,7 @@ steps:
   - vllm/v1/core/kv_cache_utils.py
   - vllm/v1/kv_cache_interface.py
   - tests/v1/kv_connector/unit/test_umbp_
+  - tests/v1/kv_connector/umbp_integration/test_mori_retention.py
   - tests/v1/kv_connector/umbp_test_utils.py
   - tests/v1/kv_connector/unit/utils.py
   - tests/v1/kv_connector/conftest.py
@@ -255,7 +256,11 @@ steps:
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
   # Fail loudly instead of skipping every test if the image lacks mori.
   - python3 -c "import mori"
-  - pytest -v -s -rs tests/v1/kv_connector/unit/test_umbp_*.py
+  - >-
+    pytest -v -s
+    -rs
+    tests/v1/kv_connector/unit/test_umbp_*.py
+    tests/v1/kv_connector/umbp_integration/test_mori_retention.py
 
 - label: ":amd: (MI355 DPX) UMBP Connector Integration"
   key: amd-umbp-connector-integration-mi355
