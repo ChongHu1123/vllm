@@ -217,6 +217,21 @@ most the 32 most recent uncertain snapshots, for up to 30 seconds and within
 the requested lease. `NO_PENDING_REPLACE` means the retry is unavailable.
 Use a higher revision for a new generation or End.
 
+The scheduler freezes the keys before freeing the request's blocks. The owner
+operations run in arrival order on a bounded control queue. Only the originating
+request's terminal output waits for its receipt; other requests in the same
+batch can finish. At most 32 operations can be outstanding. An unadmitted
+Replace returns `BUSY` with its key count and sends nothing to the owner.
+Retry the original generation when capacity is available. The explicit
+`retry_replace` budget is reserved for possibly committed owner calls
+and starts when the first RPC begins.
+An admitted End fences later Replace operations for that instance. After an
+uncertain End, retry the same End revision. The adapter retains up to 32 such
+fences for the owner's maximum lease from completion of the native calls
+pending at that End. Later, unrelated activity does not extend the window.
+Retrying an End inside this window preserves its deadline. At capacity an End
+for a new instance returns `BUSY` before admission.
+
 Open and independent End use the local SyncMPClient utility channel to that
 single EngineCore. Keep the caller as the address of the instance. TP on one
 host is supported. DP requires an addressed engine transport. Its load-balanced

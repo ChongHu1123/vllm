@@ -9,7 +9,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
-from functools import lru_cache
+from functools import lru_cache, partial
 from itertools import islice
 from typing import Any, cast
 
@@ -62,6 +62,7 @@ from .data import (
     UMBPConnectorMetadata,
     UMBPConnectorWorkerMetadata,
 )
+from .delivery import Context, RetentionDelivery
 from .retention import RetentionInstances
 from .runtime import UMBPSchedulerHandle
 from .runtime.standalone import _StandaloneSchedulerHandle
@@ -276,6 +277,9 @@ class UMBPStoreConnectorScheduler:
             != "external_launcher"
             and vllm_config.cache_config.enable_prefix_caching
             else None
+        )
+        self.retention_delivery = (
+            RetentionDelivery() if self._retention_instances is not None else None
         )
         transfer_config = vllm_config.kv_transfer_config
         assert transfer_config is not None
@@ -1673,19 +1677,51 @@ class UMBPStoreConnectorScheduler:
 
     def retention_control(
         self, operation: str, instance: str = "", revision: int = 0
-    ) -> dict[str, str]:
-        runtime = self.runtime
+    ) -> dict[str, str] | Future:
+        delivery = self.retention_delivery
         instances = self._retention_instances
-        if not isinstance(runtime, _StandaloneSchedulerHandle) or instances is None:
+        runtime = self.runtime
+        if (
+            delivery is None
+            or instances is None
+            or not isinstance(runtime, _StandaloneSchedulerHandle)
+        ):
             return {"status": "UNSUPPORTED"}
+        context = (
+            instances.revision(instance, revision) if operation != "open" else None
+        )
+        call = partial(
+            self._run_retention_control, runtime, instances, operation, context
+        )
+        if operation != "open":
+            if context is None or operation not in ("retry_replace", "end"):
+                return {"status": "INVALID"}
+            if operation == "end":
+                return delivery.end(context, runtime, call)
+            if delivery.replacing(context):
+                return {"status": "BUSY"}
+            if not instances.has_retry(context):
+                return {"status": "NO_PENDING_REPLACE"}
+            if delivery.fenced(context) or runtime.retention_busy:
+                return {"status": "BUSY"}
+        future = delivery.submit(call)
+        return future if future is not None else {"status": "BUSY"}
+
+    @staticmethod
+    def _run_retention_control(
+        runtime: _StandaloneSchedulerHandle,
+        instances: RetentionInstances,
+        operation: str,
+        context: Context | None,
+    ) -> dict[str, str]:
         try:
             if operation == "open":
                 epoch = runtime.retention_owner_epoch()
                 if epoch is None:
                     return {"status": "UNSUPPORTED"}
                 return {"status": "APPLIED", "instance": instances.open(epoch)}
-            context = instances.revision(instance, revision)
-            if context is not None and operation == "retry_replace":
+            assert context is not None
+            if operation == "retry_replace":
                 if runtime.retention_busy and instances.has_retry(context):
                     return {"status": "BUSY"}
                 pending = instances.take_retry(context)
@@ -1696,19 +1732,19 @@ class UMBPStoreConnectorScheduler:
                 if status in ("APPLIED", "DUPLICATE"):
                     instances.forget_through(context)
                 return {"status": status}
-            if context is not None and operation == "end":
+            if operation == "end":
                 status = runtime.end_context(context)
                 if status in ("APPLIED", "DUPLICATE", "ENDED", "STALE_EPOCH"):
                     instances.forget_through(context)
                 return {"status": status}
-        except (RuntimeError, TimeoutError) as exc:
+        except Exception as exc:
             logger.warning("UMBP retention %s failed: %s", operation, exc)
             return {"status": "UNAVAILABLE"}
         return {"status": "INVALID"}
 
     def _retain_finished_prefix(
         self, request: Request, block_ids: tuple[list[int], ...]
-    ) -> dict[str, str | int] | None:
+    ) -> dict[str, str | int] | Future | None:
         transfer = getattr(request, "kv_transfer_params", None)
         if not transfer or "umbp_retention" not in transfer:
             return None
@@ -1766,10 +1802,33 @@ class UMBPStoreConnectorScheduler:
                 keys.extend(_rank_keys(codec, self.topology, block_hash, group_id))
 
         keys = list(dict.fromkeys(keys))
+        assert self.retention_delivery is not None
+        future = self.retention_delivery.replace(
+            request.request_id,
+            context,
+            self._replace_snapshot,
+            runtime,
+            instances,
+            context,
+            keys,
+            lease_ms,
+        )
+        return (
+            future if future is not None else {"status": "BUSY", "key_count": len(keys)}
+        )
+
+    @staticmethod
+    def _replace_snapshot(
+        runtime: _StandaloneSchedulerHandle,
+        instances: RetentionInstances,
+        context: tuple[str, str, str, int],
+        keys: list[str],
+        lease_ms: int,
+    ) -> dict[str, str | int]:
         started = time.monotonic()
         try:
             status = runtime.replace_context(context, keys, lease_ms)
-        except (RuntimeError, TimeoutError) as exc:
+        except Exception as exc:
             logger.warning("UMBP retention ReplaceContext failed: %s", exc)
             status = "UNAVAILABLE"
         if status == "UNAVAILABLE":
@@ -2207,6 +2266,8 @@ class UMBPStoreConnectorScheduler:
         return cleared
 
     def close(self) -> None:
+        if self.retention_delivery is not None:
+            self.retention_delivery.close()
         self._lookup_executor.shutdown(wait=True, cancel_futures=True)
         self._pending_lookups.clear()
         if self.runtime is not None:

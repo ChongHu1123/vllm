@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+from concurrent.futures import Future
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -299,9 +300,14 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
 
     def umbp_retention_control(
         self, operation: str, instance: str = "", revision: int = 0
-    ) -> dict[str, str]:
+    ) -> dict[str, str] | Future:
         assert self.connector_scheduler is not None
         return self.connector_scheduler.retention_control(operation, instance, revision)
+
+    @property
+    def retention_delivery(self):
+        assert self.connector_scheduler is not None
+        return self.connector_scheduler.retention_delivery
 
     def request_finished_all_groups(
         self,

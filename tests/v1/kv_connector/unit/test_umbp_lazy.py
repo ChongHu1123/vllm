@@ -199,7 +199,7 @@ def test_lazy_retention_matches_decode_store_keys(lazy_scheduler):
         {"lazy_offload": True, "save_decode_cache": False}, data_parallel_size=1
     )
     scheduler, pool = lazy_scheduler(handle, vllm_config=config)
-    instance = scheduler.retention_control("open")["instance"]
+    instance = scheduler.retention_control("open").result(timeout=5)["instance"]
     req = _request("generated", 1)
     req.kv_transfer_params = {
         "umbp_retention": {"instance": instance, "revision": 1, "lease_ms": 1000}
@@ -210,7 +210,10 @@ def test_lazy_retention_matches_decode_store_keys(lazy_scheduler):
     blocks = pool.get_new_blocks(2)
     _cache(pool, req, blocks)
     _, receipt = scheduler.request_finished(req, ([b.block_id for b in blocks],))
-    assert receipt == {"umbp_retention": {"status": "APPLIED", "key_count": 2}}
+    assert receipt["umbp_retention"].result(timeout=5) == {
+        "status": "APPLIED",
+        "key_count": 2,
+    }
     pool.free_blocks(reversed(blocks))
     stored = {key for _, key in _planned(_build(scheduler))}
     assert stored == {_key(scheduler, req, 0), _key(scheduler, req, 1)}

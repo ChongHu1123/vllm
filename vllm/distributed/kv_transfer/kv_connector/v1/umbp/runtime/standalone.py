@@ -225,6 +225,22 @@ class _SchedulerCalls(_DaemonTransferPool):
         with self._submit_lock:
             return any(not f.done() for f in self._active)
 
+    def after_pending(self, callback: Callable[[], None]) -> None:
+        # Capture this operation's predecessors. Later, unrelated RPCs must
+        # not postpone the deadline of an already uncertain End.
+        with self._submit_lock:
+            active = tuple(f for f in self._active if not f.done())
+        if not active:
+            callback()
+            return
+
+        def check(_: Future) -> None:
+            if all(f.done() for f in active):
+                callback()
+
+        for f in active:
+            f.add_done_callback(check)
+
     def call(self, fn: Callable, *args: Any) -> Any:
         with self._submit_lock:
             self._overdue = {f for f in self._overdue if not f.done()}
@@ -268,12 +284,16 @@ class _StandaloneSchedulerHandle(UMBPSchedulerHandle):
         self._address = address
         self._close_timeout_s = close_timeout_s
         self._calls = _SchedulerCalls("umbp-standalone-lookup", call_timeout_s)
+        self.max_retention_lease_ms = 0
         self._control = _SchedulerCalls("umbp-standalone-retention", call_timeout_s)
         self._last_failure_log = float("-inf")
 
     @property
     def retention_busy(self) -> bool:
         return self._control.busy
+
+    def after_pending_retention(self, callback: Callable[[], None]) -> None:
+        self._control.after_pending(callback)
 
     def lookup(self, keys: Sequence[str]) -> Sequence[bool | None]:
         if not keys:
@@ -304,6 +324,8 @@ class _StandaloneSchedulerHandle(UMBPSchedulerHandle):
         ):
             return None
         caps = self._control.call(self._client.get_lifetime_capabilities)
+        if caps.version == 1:
+            self.max_retention_lease_ms = caps.max_lease_ms
         return caps.owner_epoch if caps.version == 1 else None
 
     def replace_context(

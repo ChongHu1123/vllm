@@ -4,6 +4,7 @@
 
 import hmac
 import time
+from threading import Lock
 from uuid import uuid4
 
 
@@ -11,6 +12,7 @@ class RetentionInstances:
     def __init__(self) -> None:
         self._secret = uuid4().bytes
         self._adapter_epoch = uuid4().hex
+        self._lock = Lock()
         # Scheduler-local replay material only for unacknowledged RPCs.
         self._pending: dict[
             tuple[str, str, str, int], tuple[float, tuple[str, ...], int]
@@ -25,34 +27,33 @@ class RetentionInstances:
     ) -> None:
         now = time.monotonic()
         deadline = started + min(30.0, lease_ms / 1000)
-        self._pending = {k: v for k, v in self._pending.items() if v[0] > now}
-        if deadline <= now or context in self._pending:
-            return
-        if len(self._pending) >= 32:
-            del self._pending[next(iter(self._pending))]
-        self._pending[context] = (deadline, tuple(keys), lease_ms)
+        with self._lock:
+            self._pending = {k: v for k, v in self._pending.items() if v[0] > now}
+            if deadline <= now or context in self._pending:
+                return
+            if len(self._pending) >= 32:
+                del self._pending[next(iter(self._pending))]
+            self._pending[context] = (deadline, tuple(keys), lease_ms)
 
     def has_retry(self, context: tuple[str, str, str, int]) -> bool:
-        entry = self._pending.get(context)
-        if entry is None:
-            return False
-        if entry[0] <= time.monotonic():
-            del self._pending[context]
-            return False
-        return True
+        with self._lock:
+            entry = self._pending.get(context)
+            return entry is not None and entry[0] > time.monotonic()
 
     def take_retry(
         self, context: tuple[str, str, str, int]
     ) -> tuple[tuple[str, ...], int] | None:
-        if not self.has_retry(context):
-            return None
-        _, keys, lease_ms = self._pending.pop(context)
-        return keys, lease_ms
+        with self._lock:
+            entry = self._pending.pop(context, None)
+            if entry is None or entry[0] <= time.monotonic():
+                return None
+            return entry[1], entry[2]
 
     def forget_through(self, context: tuple[str, str, str, int]) -> None:
-        for old in tuple(self._pending):
-            if old[:3] == context[:3] and old[3] <= context[3]:
-                del self._pending[old]
+        with self._lock:
+            for old in tuple(self._pending):
+                if old[:3] == context[:3] and old[3] <= context[3]:
+                    del self._pending[old]
 
     def open(self, owner_epoch: str) -> str:
         identity = owner_epoch + uuid4().hex
