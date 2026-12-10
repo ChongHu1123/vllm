@@ -117,6 +117,27 @@ def test_uncertain_end_fences_replay_and_expires(monkeypatch):
         )
         assert entered.wait(5)
         assert receipt(first) == {"status": "UNAVAILABLE", "key_count": 1}
+        # The native lane locally rejects these calls. They must not evict
+        # the replay material for the original, possibly committed snapshot.
+        for index in range(32):
+            other = instances.open(caps.owner_epoch)
+            revision = instances.revision(other, 1)
+            assert revision is not None
+            rejected = dispatch.replace(
+                f"blocked-{index}",
+                revision,
+                scheduler._replace_snapshot,
+                runtime,
+                instances,
+                revision,
+                ["other"],
+                30000,
+            )
+            assert receipt(rejected) == {"status": "BUSY", "key_count": 1}
+            assert control("retry_replace", other, 1) == {
+                "status": "NO_PENDING_REPLACE"
+            }
+        assert instances.has_retry(context)
         assert control("end", opened, 2) == {"status": "UNAVAILABLE"}
         owner.end_context.assert_not_called()
         assert control("retry_replace", opened, 1) == {"status": "BUSY"}
@@ -147,13 +168,16 @@ def test_uncertain_end_fences_replay_and_expires(monkeypatch):
 
         owner.get_lifetime_capabilities = other_open
         unrelated = scheduler.retention_control("open")
+        other_completed = Event()
         try:
             assert other_entered.wait(5)
+            runtime.after_pending_retention(other_completed.set)
             now = 260.0
             assert not dispatch.fenced(context)
         finally:
             other_release.set()
         receipt(unrelated)
+        assert other_completed.wait(5)
         owner.end_context.return_value.name = "APPLIED"
         assert control("end", new, 1) == {"status": "APPLIED"}
         assert control("end", opened, 2) == {"status": "APPLIED"}
@@ -241,7 +265,7 @@ def test_pause_preserves_deferred_output(mode):
     core = object.__new__(EngineCoreProc)
     core.scheduler = Mock()
     core.scheduler.finish_requests.return_value = []
-    core.vllm_config = SimpleNamespace(aux_output_config=SimpleNamespace(enabled=False))
+    core.vllm_config = SimpleNamespace(aux_output_config=SimpleNamespace(enabled=True))
     core.has_work = lambda: False
     core._finish_pause = Mock()
     core._idle_state_callbacks = []
@@ -262,6 +286,7 @@ def test_pause_preserves_deferred_output(mode):
             new_token_ids=[7],
             finish_reason=FinishReason.LENGTH,
             kv_transfer_params={"umbp_retention": first},
+            aux_objects=[("object-key", 0, 64)],
         )
         dispatch.send(
             core.output_queue.put_nowait, (0, EngineCoreOutputs(outputs=[row]))
@@ -285,6 +310,7 @@ def test_pause_preserves_deferred_output(mode):
             FinishReason.LENGTH if mode == "wait" else FinishReason.ABORT
         )
         assert output.outputs[0].new_token_ids == ([7] if mode == "wait" else [])
+        assert output.outputs[0].aux_objects == [("object-key", 0, 64)]
         core._finish_pause.assert_called_once()
         release.set()
         first.result(timeout=5)

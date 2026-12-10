@@ -193,7 +193,10 @@ class RetentionDelivery:
                 else:
                     item[1].outputs = [
                         EngineCoreOutput(
-                            out.request_id, [], finish_reason=FinishReason.ABORT
+                            out.request_id,
+                            [],
+                            finish_reason=FinishReason.ABORT,
+                            aux_objects=out.aux_objects,
                         )
                     ]
                     item[1].packed_logprobs = None

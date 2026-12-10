@@ -210,6 +210,10 @@ def _build_client(options: dict[str, Any]) -> Any:
     return client
 
 
+class _SchedulerCallBusy(TimeoutError):
+    """A previous timed-out call is still running. This call was not sent."""
+
+
 class _SchedulerCalls(_DaemonTransferPool):
     """One ordered lane. Stop queueing work while a timed-out call is pending."""
 
@@ -245,7 +249,9 @@ class _SchedulerCalls(_DaemonTransferPool):
         with self._submit_lock:
             self._overdue = {f for f in self._overdue if not f.done()}
             if self._overdue:
-                raise TimeoutError("an earlier call to the server has not returned")
+                raise _SchedulerCallBusy(
+                    "an earlier call to the server has not returned"
+                )
             self._active = {f for f in self._active if not f.done()}
             future = self.submit(fn, *args)
             self._active.add(future)
@@ -333,9 +339,12 @@ class _StandaloneSchedulerHandle(UMBPSchedulerHandle):
     ) -> str:
         from mori.umbp import ContextRevision
 
-        return self._control.call(
-            self._client.replace_context, ContextRevision(*revision), keys, lease_ms
-        ).name
+        try:
+            return self._control.call(
+                self._client.replace_context, ContextRevision(*revision), keys, lease_ms
+            ).name
+        except _SchedulerCallBusy:
+            return "BUSY"
 
     def end_context(self, revision: tuple[str, str, str, int]) -> str:
         from mori.umbp import ContextRevision

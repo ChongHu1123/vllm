@@ -222,6 +222,7 @@ operations run in arrival order on a bounded control queue. Only the originating
 request's terminal output waits for its receipt; other requests in the same
 batch can finish. At most 32 operations can be outstanding. An unadmitted
 Replace returns `BUSY` with its key count and sends nothing to the owner.
+The same applies while a previous timed-out native call still occupies the lane.
 Retry the original generation when capacity is available. The explicit
 `retry_replace` budget is reserved for possibly committed owner calls
 and starts when the first RPC begins.
