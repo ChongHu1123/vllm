@@ -7,7 +7,7 @@ from collections.abc import Callable
 from concurrent.futures import Future
 from dataclasses import dataclass
 from functools import partial
-from threading import BoundedSemaphore, Condition, Event, RLock
+from threading import Condition, Event, RLock
 from typing import Any
 
 from vllm.v1.engine import EngineCoreOutput, EngineCoreOutputs, FinishReason
@@ -32,7 +32,6 @@ class RetentionDelivery:
         # All owner operations, including End and explicit replay, enter in
         # EngineCore order. The native handle bounds each network wait.
         self._executor: _DaemonTransferPool | None = None
-        self._slots = BoundedSemaphore(32)
         self._lock = Condition(RLock())
         self._awaiting: dict[
             str, tuple[Future, Send, tuple[int, EngineCoreOutputs]]
@@ -46,7 +45,7 @@ class RetentionDelivery:
 
     def submit(self, fn: Callable, *args: Any) -> Future | None:
         with self._lock:
-            if self._closed or not self._slots.acquire(blocking=False):
+            if self._closed or len(self._active) >= 32:
                 return None
             if self._executor is None:
                 self._executor = _DaemonTransferPool(1, "umbp-receipt")
@@ -58,7 +57,6 @@ class RetentionDelivery:
     def _completed(self, work: Future) -> None:
         with self._lock:
             self._active.discard(work)
-            self._slots.release()
             self._lock.notify_all()
 
     def replace(

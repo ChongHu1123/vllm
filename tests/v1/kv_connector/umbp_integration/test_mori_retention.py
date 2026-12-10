@@ -9,7 +9,7 @@ import tempfile
 from collections import defaultdict
 from concurrent.futures import Future
 from contextlib import closing
-from threading import Event
+from threading import Event, Thread
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -64,6 +64,82 @@ from vllm.v1.request import Request, RequestStatus
 
 def receipt(value):
     return value.result(timeout=10) if isinstance(value, Future) else value
+
+
+@pytest.mark.parametrize("failure", ["thread_start", "submit"])
+def test_open_recovers_capacity_after_local_failure(monkeypatch, failure):
+    from vllm.distributed.kv_transfer.kv_connector.v1.umbp.delivery import (
+        RetentionDelivery,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.umbp.runtime.standalone import (
+        _DaemonTransferPool,
+    )
+
+    entered, release = Event(), Event()
+
+    def owner_epoch():
+        entered.set()
+        assert release.wait(10)
+        return "e" * 32
+
+    runtime = Mock(spec=_StandaloneSchedulerHandle)
+    runtime.retention_owner_epoch.side_effect = owner_epoch
+    runtime.max_retention_lease_ms = 60000
+    runtime.end_context.return_value = "APPLIED"
+    scheduler = object.__new__(UMBPStoreConnectorScheduler)
+    scheduler.runtime = runtime
+    scheduler.retention_delivery = dispatch = RetentionDelivery()
+    scheduler._retention_instances = RetentionInstances()
+    connector = object.__new__(UMBPStoreConnector)
+    connector.connector_scheduler = scheduler
+    core = object.__new__(EngineCoreProc)
+    core.scheduler = SimpleNamespace(get_kv_connector=lambda: connector)
+    core.shutdown_state = EngineShutdownState.RUNNING
+    core.output_queue = queue.Queue()
+
+    def submit(call_id, *args):
+        core._handle_client_request(
+            EngineCoreRequestType.UTILITY,
+            (3, call_id, "umbp_retention_control", args),
+        )
+
+    def read(call_id):
+        client, batch = core.output_queue.get(timeout=5)
+        reply = batch.utility_output
+        assert client == 3 and reply.call_id == call_id
+        return reply
+
+    try:
+        with monkeypatch.context() as fault:
+            target, method = (
+                (Thread, "start")
+                if failure == "thread_start"
+                else (_DaemonTransferPool, "submit")
+            )
+            fault.setattr(target, method, Mock(side_effect=RuntimeError(failure)))
+            for call_id in range(100, 132):
+                submit(call_id, "open")
+                reply = read(call_id)
+                assert failure in reply.failure_message and reply.result is None
+            runtime.retention_owner_epoch.assert_not_called()
+
+        # Reuse all 32 slots on the same EngineCore while its first RPC waits.
+        for call_id in range(1, 33):
+            submit(call_id, "open")
+        assert entered.wait(5)
+        submit(33, "open")
+        assert read(33).result.result == {"status": "BUSY"}
+        release.set()
+        for call_id in range(1, 33):
+            opened = read(call_id).result.result
+            assert opened["status"] == "APPLIED"
+        assert runtime.retention_owner_epoch.call_count == 32
+        submit(34, "end", opened["instance"], 1)
+        assert read(34).result.result == {"status": "APPLIED"}
+        runtime.end_context.assert_called_once()
+    finally:
+        release.set()
+        dispatch.close()
 
 
 def test_uncertain_end_fences_replay_and_expires(monkeypatch):
