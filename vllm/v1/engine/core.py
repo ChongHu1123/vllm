@@ -608,6 +608,8 @@ class EngineCore:
 
     def abort_requests(self, request_ids: list[str]):
         """Abort requests from the scheduler."""
+        if delivery := getattr(self, "_retention_delivery", None):
+            delivery.abort(request_ids)
         # TODO: The scheduler doesn't really need to know the
         # specific finish reason, TBD whether we propagate that
         # (i.e. client-aborted vs stop criteria met).
@@ -967,6 +969,17 @@ class EngineCore:
         return self.scheduler.reset_prefix_cache(
             reset_running_requests, reset_connector
         )
+
+    def umbp_retention_control(
+        self, operation: str, instance: str = "", revision: int = 0
+    ) -> dict[str, str] | Future:
+        if not isinstance(self, EngineCoreProc):
+            return {"status": "UNSUPPORTED"}
+        connector = self.scheduler.get_kv_connector()
+        control = getattr(connector, "umbp_retention_control", None)
+        if control is None:
+            return {"status": "UNSUPPORTED"}
+        return control(operation, instance, revision)
 
     def reset_encoder_cache(self) -> None:
         """Reset the encoder cache to invalidate all cached encoder outputs.
@@ -1413,6 +1426,7 @@ class EngineCoreProc(EngineCore):
         identity = self.engine_index.to_bytes(length=2, byteorder="little")
         self.engines_running = False
         self.shutdown_state = EngineShutdownState.RUNNING
+        self._shutdown_started_at: float
         self.reject_new_requests = False
         # Restores suffix this id, which already has the DP rank.
         kv_transfer_config = vllm_config.kv_transfer_config
@@ -1466,6 +1480,9 @@ class EngineCoreProc(EngineCore):
                 internal_dp_balancing,
             )
 
+            self._retention_delivery = getattr(
+                self.scheduler.get_kv_connector(), "retention_delivery", None
+            )
             # Initialize fault tolerance settings.
             self.enable_fault_tolerance = (
                 vllm_config.parallel_config.enable_fault_tolerance
@@ -1753,7 +1770,7 @@ class EngineCoreProc(EngineCore):
             # A termination signal can arrive while engine_core is still being
             # constructed. At that point the request cannot be recorded on
             # engine_core, so keep it in its own flag and apply it later.
-            shutdown_requested = False
+            shutdown_requested_at: float | None = None
 
             def wakeup_engine():
                 # Wakes up idle engine via input_queue when shutdown is requested
@@ -1763,7 +1780,7 @@ class EngineCoreProc(EngineCore):
                 engine_core.input_queue.put_nowait((EngineCoreRequestType.WAKEUP, None))
 
             def signal_handler(signum, frame):
-                nonlocal shutdown_requested
+                nonlocal shutdown_requested_at
                 signal_name = signal.Signals(signum).name
                 logger.info(
                     "[shutdown] EngineCore: trigger received signal=%s",
@@ -1772,8 +1789,10 @@ class EngineCoreProc(EngineCore):
                 if signum == signal.SIGTERM:
                     get_watch_dog().handle_failure(signal_name)
                 # Record the request first so it survives the construction window.
-                shutdown_requested = True
+                if shutdown_requested_at is None:
+                    shutdown_requested_at = time.monotonic()
                 if engine_core is not None:
+                    engine_core._shutdown_started_at = shutdown_requested_at
                     engine_core.shutdown_state = EngineShutdownState.REQUESTED
                 # signal_callback is armed only after engine_core exists. Don't
                 # trigger it earlier: it is one-shot, and a wakeup cannot be
@@ -1802,7 +1821,8 @@ class EngineCoreProc(EngineCore):
             # Apply a signal received during construction before entering the
             # loop. run_busy_loop calls _handle_shutdown first, so the loop exits
             # right away instead of blocking on an idle input_queue.
-            if shutdown_requested:
+            if shutdown_requested_at is not None:
+                engine_core._shutdown_started_at = shutdown_requested_at
                 engine_core.shutdown_state = EngineShutdownState.REQUESTED
 
             # Arm the wakeup callback only now that input_queue exists, so a
@@ -1952,7 +1972,10 @@ class EngineCoreProc(EngineCore):
         outputs, model_executed = self.step_fn()
         # Put EngineCoreOutputs into the output queue.
         for output in outputs.items() if outputs else ():
-            self.output_queue.put_nowait(output)
+            if self._retention_delivery is None:
+                self.output_queue.put_nowait(output)
+            else:
+                self._retention_delivery.send(self.output_queue.put_nowait, output)
         # Post-step hook.
         self.post_step(model_executed)
 
@@ -1965,6 +1988,17 @@ class EngineCoreProc(EngineCore):
         return model_executed
 
     def _notify_idle_state_callbacks(self) -> None:
+        delivery = getattr(self, "_retention_delivery", None)
+        if (
+            self._idle_state_callbacks
+            and delivery is not None
+            and delivery.wait_for_outputs(
+                lambda: self.input_queue.put_nowait(
+                    (EngineCoreRequestType.WAKEUP, None)
+                )
+            )
+        ):
+            return
         while self._idle_state_callbacks:
             callback = self._idle_state_callbacks.pop()
             callback(self)
@@ -2009,6 +2043,13 @@ class EngineCoreProc(EngineCore):
 
         # Exit when no work remaining
         if not self.has_work():
+            if self._retention_delivery is not None:
+                remaining = (
+                    self._shutdown_started_at
+                    + self.vllm_config.shutdown_timeout
+                    - time.monotonic()
+                )
+                self._retention_delivery.close(max(0.0, remaining))
             logger.info(
                 "[shutdown] EngineCore: request processing complete; "
                 "starting resource teardown"
@@ -2553,6 +2594,8 @@ class EngineCoreProc(EngineCore):
                 None, RequestStatus.FINISHED_ABORTED
             )
             self._send_abort_outputs(aborted_reqs)
+            if delivery := getattr(self, "_retention_delivery", None):
+                delivery.abort_outputs()
 
         pause_state = PauseState.PAUSED_ALL if mode == "keep" else PauseState.PAUSED_NEW
         self.scheduler.set_pause_state(pause_state)
@@ -2649,7 +2692,8 @@ class EngineCoreProc(EngineCore):
         return `None` synchronously; False if the pause is still pending
         and the caller should register an idle-state callback to finish it.
         """
-        return not self.has_work()
+        delivery = getattr(self, "_retention_delivery", None)
+        return not self.has_work() and not (delivery and delivery.wait_for_outputs())
 
     def _send_finish_outputs_to_client(
         self,

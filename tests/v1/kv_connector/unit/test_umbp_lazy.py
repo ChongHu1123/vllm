@@ -7,6 +7,7 @@ these tests drive a real pool and real `Request` objects through it.
 """
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -28,6 +29,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.umbp.data import (
     RankTopology,
     UMBPNamespace,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.umbp.runtime.standalone import (
+    _StandaloneSchedulerHandle,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.umbp.scheduler import (
     UMBPStoreConnectorScheduler,
 )
@@ -43,7 +47,7 @@ from vllm.v1.core.kv_cache_utils import (
 from vllm.v1.core.sched.output import CachedRequestData, NewRequestData
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
-from vllm.v1.request import Request
+from vllm.v1.request import Request, RequestStatus
 
 _BLOCK_SIZE = 16
 
@@ -184,6 +188,36 @@ def test_lazy_offload_defers_store_until_blocks_enter_free_queue(lazy_scheduler)
         (tail.block_id, _key(scheduler, request, 1)),
         (head.block_id, _key(scheduler, request, 0)),
     ]
+
+
+def test_lazy_retention_matches_decode_store_keys(lazy_scheduler):
+    handle = Mock(spec=_StandaloneSchedulerHandle)
+    handle.retention_owner_epoch.return_value = "e" * 32
+    handle.replace_context.return_value = "APPLIED"
+    handle.lookup.side_effect = lambda keys: [False] * len(keys)
+    config = _vllm_config(
+        {"lazy_offload": True, "save_decode_cache": False}, data_parallel_size=1
+    )
+    scheduler, pool = lazy_scheduler(handle, vllm_config=config)
+    instance = scheduler.retention_control("open").result(timeout=5)["instance"]
+    req = _request("generated", 1)
+    req.kv_transfer_params = {
+        "umbp_retention": {"instance": instance, "revision": 1, "lease_ms": 1000}
+    }
+    req.append_output_token_ids(list(range(100, 100 + _BLOCK_SIZE + 1)))
+    req.num_computed_tokens = 2 * _BLOCK_SIZE
+    req.status = RequestStatus.FINISHED_LENGTH_CAPPED
+    blocks = pool.get_new_blocks(2)
+    _cache(pool, req, blocks)
+    _, receipt = scheduler.request_finished(req, ([b.block_id for b in blocks],))
+    assert receipt["umbp_retention"].result(timeout=5) == {
+        "status": "APPLIED",
+        "key_count": 2,
+    }
+    pool.free_blocks(reversed(blocks))
+    stored = {key for _, key in _planned(_build(scheduler))}
+    assert stored == {_key(scheduler, req, 0), _key(scheduler, req, 1)}
+    assert set(handle.replace_context.call_args.args[1]) == stored
 
 
 def test_lazy_store_pins_blocks_until_the_store_completes(lazy_scheduler):

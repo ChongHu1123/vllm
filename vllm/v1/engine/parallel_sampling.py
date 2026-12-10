@@ -4,6 +4,7 @@
 from copy import copy
 from typing import cast
 
+from vllm.exceptions import VLLMValidationError
 from vllm.outputs import CompletionOutput
 from vllm.sampling_params import RequestOutputKind, SamplingParams
 from vllm.v1.engine import EngineCoreRequest
@@ -41,7 +42,11 @@ class ParentRequest:
 
     def __init__(self, request: EngineCoreRequest) -> None:
         assert request.external_req_id is not None
-        sampling_params = request.params
+        sampling_params = request.sampling_params
+        assert sampling_params is not None
+        transfer = (sampling_params.extra_args or {}).get("kv_transfer_params")
+        if isinstance(transfer, dict) and "umbp_retention" in transfer:
+            raise VLLMValidationError("UMBP retention requires one sample per revision")
         self.request_id = request.request_id
         self.external_req_id = request.external_req_id
         self.sampling_params = sampling_params

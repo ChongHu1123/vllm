@@ -261,9 +261,30 @@ class OfflineInferenceMixin:
                     f"and params ({len(params)}) must be the same."
                 )
 
-            return params
-
-        return [params] * num_requests
+            sequence = params
+        else:
+            sequence = [params] * num_requests
+        if num_requests > 1:
+            revisions: set[tuple[str, int]] = set()
+            for item in sequence:
+                if not isinstance(item, SamplingParams) or not item.extra_args:
+                    continue
+                transfer = item.extra_args.get("kv_transfer_params")
+                if not isinstance(transfer, dict) or "umbp_retention" not in transfer:
+                    continue
+                hint = transfer["umbp_retention"]
+                if not isinstance(hint, dict) or not (
+                    isinstance(hint.get("instance"), str)
+                    and type(hint.get("revision")) is int
+                ):
+                    raise VLLMValidationError("Invalid UMBP retention metadata")
+                identity = (hint["instance"], hint["revision"])
+                if identity in revisions:
+                    raise VLLMValidationError(
+                        "UMBP retention requires one prompt per revision"
+                    )
+                revisions.add(identity)
+        return sequence
 
     def _lora_request_to_seq(
         self,

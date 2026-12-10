@@ -9,7 +9,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
-from functools import lru_cache
+from functools import lru_cache, partial
 from itertools import islice
 from typing import Any, cast
 
@@ -48,7 +48,7 @@ from vllm.v1.kv_cache_interface import (
     SparseCacheRole,
 )
 from vllm.v1.outputs import KVConnectorOutput
-from vllm.v1.request import Request
+from vllm.v1.request import Request, RequestStatus
 
 from .data import (
     BlockIdentityCodec,
@@ -62,7 +62,10 @@ from .data import (
     UMBPConnectorMetadata,
     UMBPConnectorWorkerMetadata,
 )
+from .delivery import Context, RetentionDelivery
+from .retention import RetentionInstances
 from .runtime import UMBPSchedulerHandle
+from .runtime.standalone import _StandaloneSchedulerHandle
 
 logger = init_logger(__name__)
 
@@ -256,6 +259,28 @@ class UMBPStoreConnectorScheduler:
         )
         self.codec = codec
         self.topology = topology or RankTopology()
+        self._retention_groups = tuple(
+            group_id
+            for group_id in kv_cache_config.prefix_cacheable_group_ids
+            if kv_cache_config.kv_cache_groups[group_id].manager_cls
+            is FullAttentionManager
+        )
+        self._retention_instances = (
+            RetentionInstances()
+            if self._retention_groups
+            and getattr(vllm_config.parallel_config, "data_parallel_size", None) == 1
+            and getattr(vllm_config.parallel_config, "nnodes", 1) == 1
+            and not getattr(vllm_config.parallel_config, "use_ray", False)
+            and getattr(
+                vllm_config.parallel_config, "distributed_executor_backend", None
+            )
+            != "external_launcher"
+            and vllm_config.cache_config.enable_prefix_caching
+            else None
+        )
+        self.retention_delivery = (
+            RetentionDelivery() if self._retention_instances is not None else None
+        )
         transfer_config = vllm_config.kv_transfer_config
         assert transfer_config is not None
         extra = transfer_config.kv_connector_extra_config
@@ -1636,6 +1661,7 @@ class UMBPStoreConnectorScheduler:
     def request_finished(
         self, request: Request, block_ids: tuple[list[int], ...]
     ) -> tuple[bool, dict[str, Any] | None]:
+        retention = self._retain_finished_prefix(request, block_ids)
         self._register_finished_lookahead_save(request, block_ids)
         self._pending_loads.pop(request.request_id, None)
         self._load_specs.pop(request.request_id, None)
@@ -1647,7 +1673,169 @@ class UMBPStoreConnectorScheduler:
             self._register_lazy_prefix_chains(request, block_ids)
             self._request_trackers.pop(request.request_id, None)
             self._lazy_scan_pending = True
-        return False, None
+        return False, {"umbp_retention": retention} if retention is not None else None
+
+    def retention_control(
+        self, operation: str, instance: str = "", revision: int = 0
+    ) -> dict[str, str] | Future:
+        delivery = self.retention_delivery
+        instances = self._retention_instances
+        runtime = self.runtime
+        if (
+            delivery is None
+            or instances is None
+            or not isinstance(runtime, _StandaloneSchedulerHandle)
+        ):
+            return {"status": "UNSUPPORTED"}
+        context = (
+            instances.revision(instance, revision) if operation != "open" else None
+        )
+        call = partial(
+            self._run_retention_control, runtime, instances, operation, context
+        )
+        if operation != "open":
+            if context is None or operation not in ("retry_replace", "end"):
+                return {"status": "INVALID"}
+            if operation == "end":
+                return delivery.end(context, runtime, call)
+            if delivery.replacing(context):
+                return {"status": "BUSY"}
+            if not instances.has_retry(context):
+                return {"status": "NO_PENDING_REPLACE"}
+            if delivery.fenced(context) or runtime.retention_busy:
+                return {"status": "BUSY"}
+        future = delivery.submit(call)
+        return future if future is not None else {"status": "BUSY"}
+
+    @staticmethod
+    def _run_retention_control(
+        runtime: _StandaloneSchedulerHandle,
+        instances: RetentionInstances,
+        operation: str,
+        context: Context | None,
+    ) -> dict[str, str]:
+        try:
+            if operation == "open":
+                epoch = runtime.retention_owner_epoch()
+                if epoch is None:
+                    return {"status": "UNSUPPORTED"}
+                return {"status": "APPLIED", "instance": instances.open(epoch)}
+            assert context is not None
+            if operation == "retry_replace":
+                if runtime.retention_busy and instances.has_retry(context):
+                    return {"status": "BUSY"}
+                pending = instances.take_retry(context)
+                if pending is None:
+                    return {"status": "NO_PENDING_REPLACE"}
+                keys, lease_ms = pending
+                status = runtime.replace_context(context, list(keys), lease_ms)
+                if status in ("APPLIED", "DUPLICATE"):
+                    instances.forget_through(context)
+                return {"status": status}
+            if operation == "end":
+                status = runtime.end_context(context)
+                if status in ("APPLIED", "DUPLICATE", "ENDED", "STALE_EPOCH"):
+                    instances.forget_through(context)
+                return {"status": status}
+        except Exception as exc:
+            logger.warning("UMBP retention %s failed: %s", operation, exc)
+            return {"status": "UNAVAILABLE"}
+        return {"status": "INVALID"}
+
+    def _retain_finished_prefix(
+        self, request: Request, block_ids: tuple[list[int], ...]
+    ) -> dict[str, str | int] | Future | None:
+        transfer = getattr(request, "kv_transfer_params", None)
+        if not transfer or "umbp_retention" not in transfer:
+            return None
+        params = transfer["umbp_retention"]
+        runtime, codec, instances = self.runtime, self.codec, self._retention_instances
+        if (
+            not isinstance(runtime, _StandaloneSchedulerHandle)
+            or codec is None
+            or instances is None
+        ):
+            return {"status": "UNSUPPORTED"}
+        if not isinstance(params, dict):
+            return {"status": "INVALID"}
+        context = instances.revision(params.get("instance"), params.get("revision"))
+        lease_ms = params.get("lease_ms")
+        if context is None or type(lease_ms) is not int or not 0 < lease_ms < 2**32:
+            return {"status": "INVALID"}
+        if request.status not in (
+            RequestStatus.FINISHED_STOPPED,
+            RequestStatus.FINISHED_LENGTH_CAPPED,
+            RequestStatus.FINISHED_REPETITION,
+        ):
+            return None
+
+        completed = request.num_computed_tokens - (
+            request.num_in_flight_tokens - request.num_stale_output_tokens
+        )
+        # Match the data-plane save boundary, with lookahead hashes only when
+        # the required suffix has actually been generated.
+        token_limit = min(
+            completed,
+            request.num_tokens - self.num_hash_lookahead_tokens,
+            request.num_tokens
+            if self.lazy_offload or self.save_decode_cache
+            else request.num_prompt_tokens,
+        )
+        keys: list[str] = []
+        for group_id in self._retention_groups:
+            size = self.group_block_sizes[group_id]
+            count = max(0, token_limit) // size
+            if (
+                group_id >= len(block_ids)
+                or len(block_ids[group_id]) < count
+                or NULL_BLOCK_ID in block_ids[group_id][:count]
+                or (count and size % self.hash_block_size)
+                or count * size // self.hash_block_size > len(request.block_hashes)
+            ):
+                return {"status": "INCOMPLETE"}
+            for index in range(1, count + 1):
+                block_hash = self._object_hash_at_token_end(
+                    request.block_hashes, index * size
+                )
+                if not isinstance(block_hash, bytes) or not block_hash:
+                    return {"status": "INCOMPLETE"}
+                keys.extend(_rank_keys(codec, self.topology, block_hash, group_id))
+
+        keys = list(dict.fromkeys(keys))
+        assert self.retention_delivery is not None
+        future = self.retention_delivery.replace(
+            request.request_id,
+            context,
+            self._replace_snapshot,
+            runtime,
+            instances,
+            context,
+            keys,
+            lease_ms,
+        )
+        return (
+            future if future is not None else {"status": "BUSY", "key_count": len(keys)}
+        )
+
+    @staticmethod
+    def _replace_snapshot(
+        runtime: _StandaloneSchedulerHandle,
+        instances: RetentionInstances,
+        context: tuple[str, str, str, int],
+        keys: list[str],
+        lease_ms: int,
+    ) -> dict[str, str | int]:
+        started = time.monotonic()
+        try:
+            status = runtime.replace_context(context, keys, lease_ms)
+        except Exception as exc:
+            logger.warning("UMBP retention ReplaceContext failed: %s", exc)
+            status = "UNAVAILABLE"
+        if status == "UNAVAILABLE":
+            instances.remember(context, keys, lease_ms, started)
+        elif status in ("APPLIED", "DUPLICATE"):
+            instances.forget_through(context)
+        return {"status": status, "key_count": len(keys)}
 
     def _register_finished_lookahead_save(
         self, request: Request, block_ids: tuple[list[int], ...]
@@ -2078,6 +2266,8 @@ class UMBPStoreConnectorScheduler:
         return cleared
 
     def close(self) -> None:
+        if self.retention_delivery is not None:
+            self.retention_delivery.close()
         self._lookup_executor.shutdown(wait=True, cancel_futures=True)
         self._pending_lookups.clear()
         if self.runtime is not None:

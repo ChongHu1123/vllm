@@ -210,6 +210,64 @@ def _build_client(options: dict[str, Any]) -> Any:
     return client
 
 
+class _SchedulerCallBusy(TimeoutError):
+    """A previous timed-out call is still running. This call was not sent."""
+
+
+class _SchedulerCalls(_DaemonTransferPool):
+    """One ordered lane. Stop queueing work while a timed-out call is pending."""
+
+    def __init__(self, name: str, timeout: float) -> None:
+        super().__init__(1, name)
+        self._timeout = timeout
+        self._submit_lock = threading.Lock()
+        self._active: set[Future] = set()
+        self._overdue: set[Future] = set()
+
+    @property
+    def busy(self) -> bool:
+        with self._submit_lock:
+            return any(not f.done() for f in self._active)
+
+    def after_pending(self, callback: Callable[[], None]) -> None:
+        # Capture this operation's predecessors. Later, unrelated RPCs must
+        # not postpone the deadline of an already uncertain End.
+        with self._submit_lock:
+            active = tuple(f for f in self._active if not f.done())
+        if not active:
+            callback()
+            return
+
+        def check(_: Future) -> None:
+            if all(f.done() for f in active):
+                callback()
+
+        for f in active:
+            f.add_done_callback(check)
+
+    def call(self, fn: Callable, *args: Any) -> Any:
+        with self._submit_lock:
+            self._overdue = {f for f in self._overdue if not f.done()}
+            if self._overdue:
+                raise _SchedulerCallBusy(
+                    "an earlier call to the server has not returned"
+                )
+            self._active = {f for f in self._active if not f.done()}
+            future = self.submit(fn, *args)
+            self._active.add(future)
+        try:
+            return future.result(timeout=self._timeout)
+        except TimeoutError:
+            with self._submit_lock:
+                if not future.done():
+                    self._overdue.add(future)
+            raise
+        finally:
+            with self._submit_lock:
+                if future.done():
+                    self._active.discard(future)
+
+
 class _StandaloneSchedulerHandle(UMBPSchedulerHandle):
     """Answers lookups from the shared server.
 
@@ -230,34 +288,27 @@ class _StandaloneSchedulerHandle(UMBPSchedulerHandle):
     ) -> None:
         self._client = client
         self._address = address
-        self._call_timeout_s = call_timeout_s
         self._close_timeout_s = close_timeout_s
-        self._calls = _DaemonTransferPool(1, "umbp-standalone-lookup")
-        self._call_lock = threading.Lock()
-        self._unanswered: Future | None = None
+        self._calls = _SchedulerCalls("umbp-standalone-lookup", call_timeout_s)
+        self.max_retention_lease_ms = 0
+        self._control = _SchedulerCalls("umbp-standalone-retention", call_timeout_s)
         self._last_failure_log = float("-inf")
 
-    def _call(self, method: str, *args: Any) -> Any:
-        with self._call_lock:
-            if self._unanswered is not None and not self._unanswered.done():
-                raise TimeoutError("an earlier call to the server has not returned")
-            future = self._calls.submit(getattr(self._client, method), *args)
-        try:
-            return future.result(timeout=self._call_timeout_s)
-        except TimeoutError:
-            if future.done():
-                raise
-            with self._call_lock:
-                self._unanswered = future
-            raise TimeoutError(
-                f"{method} got no reply within {self._call_timeout_s:g}s"
-            ) from None
+    @property
+    def retention_busy(self) -> bool:
+        return self._control.busy
+
+    def after_pending_retention(self, callback: Callable[[], None]) -> None:
+        self._control.after_pending(callback)
 
     def lookup(self, keys: Sequence[str]) -> Sequence[bool | None]:
         if not keys:
             return []
         try:
-            result = [bool(value) for value in self._call("batch_exists", list(keys))]
+            result = [
+                bool(value)
+                for value in self._calls.call(self._client.batch_exists, list(keys))
+            ]
         except Exception as exc:
             self._log_failure("lookup", exc)
             return [None] * len(keys)
@@ -268,9 +319,43 @@ class _StandaloneSchedulerHandle(UMBPSchedulerHandle):
             return [None] * len(keys)
         return result
 
+    def retention_owner_epoch(self) -> str | None:
+        if not all(
+            callable(getattr(self._client, method, None))
+            for method in (
+                "get_lifetime_capabilities",
+                "replace_context",
+                "end_context",
+            )
+        ):
+            return None
+        caps = self._control.call(self._client.get_lifetime_capabilities)
+        if caps.version == 1:
+            self.max_retention_lease_ms = caps.max_lease_ms
+        return caps.owner_epoch if caps.version == 1 else None
+
+    def replace_context(
+        self, revision: tuple[str, str, str, int], keys: list[str], lease_ms: int
+    ) -> str:
+        from mori.umbp import ContextRevision
+
+        try:
+            return self._control.call(
+                self._client.replace_context, ContextRevision(*revision), keys, lease_ms
+            ).name
+        except _SchedulerCallBusy:
+            return "BUSY"
+
+    def end_context(self, revision: tuple[str, str, str, int]) -> str:
+        from mori.umbp import ContextRevision
+
+        return self._control.call(
+            self._client.end_context, ContextRevision(*revision)
+        ).name
+
     def clear(self) -> bool:
         try:
-            cleared = bool(self._call("clear"))
+            cleared = bool(self._calls.call(self._client.clear))
         except Exception as exc:
             self._log_failure("clear", exc)
             return False
@@ -286,9 +371,8 @@ class _StandaloneSchedulerHandle(UMBPSchedulerHandle):
 
     def close(self) -> None:
         self._calls.shutdown(wait=False, cancel_futures=True)
-        with self._call_lock:
-            unanswered = self._unanswered is not None and not self._unanswered.done()
-        if unanswered:
+        self._control.shutdown(wait=False, cancel_futures=True)
+        if self._calls.busy or self._control.busy:
             # MORI's close() waits for every in-flight call.
             self._leave_open("a call to the server never returned")
             return
