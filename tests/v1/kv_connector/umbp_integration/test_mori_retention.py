@@ -362,7 +362,6 @@ def test_pause_preserves_deferred_output(mode):
             new_token_ids=[7],
             finish_reason=FinishReason.LENGTH,
             kv_transfer_params={"umbp_retention": first},
-            aux_objects=[("object-key", 0, 64)],
         )
         dispatch.send(
             core.output_queue.put_nowait, (0, EngineCoreOutputs(outputs=[row]))
@@ -386,7 +385,7 @@ def test_pause_preserves_deferred_output(mode):
             FinishReason.LENGTH if mode == "wait" else FinishReason.ABORT
         )
         assert output.outputs[0].new_token_ids == ([7] if mode == "wait" else [])
-        assert output.outputs[0].aux_objects == [("object-key", 0, 64)]
+        assert output.outputs[0].aux_objects is None
         core._finish_pause.assert_called_once()
         release.set()
         first.result(timeout=5)
@@ -413,6 +412,38 @@ def test_shutdown_drain_uses_remaining_time(monkeypatch, now, remaining):
     core._retention_delivery.close.assert_called_once_with(remaining)
 
 
+def _retention_engine(scheduler, owner, monkeypatch):
+    scheduler.finished_req_ids_dict = defaultdict(set)
+    config = scheduler.vllm_config
+    config.kv_transfer_config = KVTransferConfig(
+        kv_connector="UMBPStoreConnector",
+        kv_role="kv_consumer",
+        kv_connector_extra_config={
+            "mode": "standalone",
+            "endpoint": "/test.sock",
+            "key_namespace": "receipt-test",
+            "load_async": False,
+        },
+    )
+    monkeypatch.setitem(
+        sys.modules, "mori.umbp", SimpleNamespace(ContextRevision=lambda *args: args)
+    )
+    handle = _StandaloneSchedulerHandle(owner, "test", 15, 1)
+    monkeypatch.setattr(
+        StandaloneRuntime, "create_scheduler_handle", lambda *args: handle
+    )
+    connector = UMBPStoreConnector(
+        config, KVConnectorRole.SCHEDULER, scheduler.kv_cache_config
+    )
+    scheduler.connector = connector
+    core = object.__new__(EngineCoreProc)
+    core.scheduler = scheduler
+    core.output_queue = queue.Queue()
+    core._retention_delivery = getattr(connector, "retention_delivery", None)
+    core.post_step = lambda model_executed: None
+    return core
+
+
 @pytest.mark.parametrize("lost_reply", [False, True, "queued"])
 def test_first_replace_does_not_block_engine_step(tmp_path, monkeypatch, lost_reply):
     from vllm.distributed.kv_transfer.kv_connector.v1.umbp import (
@@ -434,18 +465,6 @@ def test_first_replace_does_not_block_engine_step(tmp_path, monkeypatch, lost_re
         skip_tokenizer_init=True,
         max_num_batched_tokens=64,
         max_model_len=64,
-    )
-    scheduler.finished_req_ids_dict = defaultdict(set)
-    config = scheduler.vllm_config
-    config.kv_transfer_config = KVTransferConfig(
-        kv_connector="UMBPStoreConnector",
-        kv_role="kv_consumer",
-        kv_connector_extra_config={
-            "mode": "standalone",
-            "endpoint": "/test.sock",
-            "key_namespace": "receipt-test",
-            "load_async": False,
-        },
     )
     entered, release = Event(), Event()
     open_entered, open_release = Event(), Event()
@@ -472,22 +491,7 @@ def test_first_replace_does_not_block_engine_step(tmp_path, monkeypatch, lost_re
         replace_context=replace,
         end_context=end,
     )
-    monkeypatch.setitem(
-        sys.modules, "mori.umbp", SimpleNamespace(ContextRevision=lambda *args: args)
-    )
-    handle = _StandaloneSchedulerHandle(owner, "test", 15, 1)
-    monkeypatch.setattr(
-        StandaloneRuntime, "create_scheduler_handle", lambda *args: handle
-    )
-    connector = UMBPStoreConnector(
-        config, KVConnectorRole.SCHEDULER, scheduler.kv_cache_config
-    )
-    scheduler.connector = connector
-    core = object.__new__(EngineCoreProc)
-    core.scheduler = scheduler
-    core.output_queue = queue.Queue()
-    core._retention_delivery = getattr(connector, "retention_delivery", None)
-    core.post_step = lambda model_executed: None
+    core = _retention_engine(scheduler, owner, monkeypatch)
 
     def step():
         scheduled = scheduler.schedule()
@@ -576,6 +580,209 @@ def test_first_replace_does_not_block_engine_step(tmp_path, monkeypatch, lost_re
     finally:
         open_release.set()
         release.set()
+        scheduler.shutdown()
+
+
+@pytest.mark.parametrize(
+    "mode,prompt,prompt_start,steps,prefill,expected",
+    [
+        ("abort", 4, 3, 1, "cold", []),
+        ("abort", 15, 0, 2, "cold", [(0, 15)]),
+        ("abort", 14, 0, 4, "cold", [(0, 16)]),
+        ("abort", 17, 0, 3, "cold", [(0, 16), (16, 18)]),
+        ("abort", 40, 19, 1, "chunked", [(16, 32)]),
+        ("abort", 40, 3, 1, "hit", [(0, 16), (16, 32)]),
+        ("success", 4, 3, 1, "cold", [(0, 4)]),
+        ("success", 15, 0, 2, "cold", [(0, 16)]),
+        ("cancel", 17, 0, 3, "cold", []),
+    ],
+    ids=[
+        "first",
+        "full-to-tail",
+        "drop-tail",
+        "shorten-tail",
+        "chunked",
+        "hit",
+        "success",
+        "success-full",
+        "cancel",
+    ],
+)
+def test_deferred_terminal_aux_objects(
+    tmp_path, monkeypatch, mode, prompt, prompt_start, steps, prefill, expected
+):
+    from tests.v1.core.test_aux_objects import (
+        _abort,
+        _add,
+        _Engine,
+        _engine_core,
+        _model_output,
+        _spans,
+        _turn,
+    )
+    from vllm.config import AuxOutputConfig
+    from vllm.distributed.aux_output_connector.object_store import (
+        AuxSampleReleaser,
+        read_aux_rows,
+    )
+    from vllm.v1.engine import CheckpointState
+
+    OPTConfig(architectures=["OPTForCausalLM"]).save_pretrained(tmp_path)
+    config = dict(
+        model=str(tmp_path),
+        skip_tokenizer_init=True,
+        max_num_batched_tokens=16 if prefill == "chunked" else 64,
+        max_model_len=64,
+    )
+
+    def make_aux_engine():
+        engine = _Engine(**config)
+        if prefill == "hit":
+            _turn(engine, "warm", prompt)
+            engine.pause()
+        return engine
+
+    chunks = 2 if prefill == "chunked" else 0
+    if mode == "abort":
+        # The native abort at the same client-visible point provides the
+        # reference even when the terminal step has already been scheduled.
+        native = make_aux_engine()
+        _add(native, "r", prompt, steps, prompt_start=prompt_start)
+        for _ in range(chunks):
+            chunk = native.schedule()
+            assert chunk.num_scheduled_tokens == {"r": 16}
+            assert not native.step(chunk)
+        for _ in range(steps - 1):
+            native.step(native.schedule(), {"r": [7]})
+        pending = native.schedule()
+        original_abort = _abort(native, "r")
+        native.step(pending, {"r": [7]})
+        native.close()
+        assert _spans(original_abort.aux_objects or []) == expected
+
+    aux = make_aux_engine()
+    scheduler = aux.scheduler
+    scheduler.vllm_config.aux_output_config = AuxOutputConfig(
+        enable_return_routed_experts=True, object_key_prefix="job"
+    )
+    entered, release = Event(), Event()
+
+    def replace(*args):
+        entered.set()
+        assert release.wait(10)
+        return SimpleNamespace(name="APPLIED")
+
+    owner = SimpleNamespace(
+        get_lifetime_capabilities=lambda: SimpleNamespace(
+            version=1, owner_epoch="e" * 32, max_lease_ms=60000
+        ),
+        batch_exists=lambda keys: [False] * len(keys),
+        replace_context=replace,
+        end_context=lambda *args: SimpleNamespace(name="APPLIED"),
+    )
+    core = _retention_engine(scheduler, owner, monkeypatch)
+    core.vllm_config = scheduler.vllm_config
+    core._checkpoint_state = CheckpointState.RUNNING
+    core.collective_rpc = _engine_core(aux).collective_rpc
+    core.model_executor = Mock()
+    core.engines_running = False
+    core.batch_queue = None
+
+    def step():
+        schedule = scheduler.schedule()
+        sampled = {"r": [7]} if "r" in aux.complete(schedule) else {}
+        model = _model_output(schedule, sampled)
+        if sampled:
+            model.logprobs = LogprobsLists(
+                np.array([[7]], dtype=np.int32),
+                np.array([[0]], dtype=np.float32),
+                np.array([1], dtype=np.int32),
+            )
+        return scheduler.update_from_output(schedule, model), bool(model.req_ids)
+
+    core.step_fn = step
+    try:
+        address = receipt(core.umbp_retention_control("open"))["instance"]
+        req = _add(aux, "r", prompt, steps, prompt_start=prompt_start)
+        assert req.sampling_params is not None
+        req.sampling_params.logprobs = 1
+        req.kv_transfer_params = {
+            "umbp_retention": {"instance": address, "revision": 1, "lease_ms": 30000}
+        }
+        for chunk_index in range(chunks):
+            core._process_engine_step()
+            assert req.num_computed_tokens == 16 * (chunk_index + 1)
+            assert req.num_output_tokens == 0
+            while not core.output_queue.empty():
+                _, batch = core.output_queue.get_nowait()
+                assert not batch.outputs and not batch.finished_requests
+        for _ in range(steps - 1):
+            core._process_engine_step()
+            _, batch = core.output_queue.get(timeout=5)
+            assert batch.outputs[0].new_token_ids == [7]
+            assert batch.outputs[0].aux_objects is None
+            assert batch.packed_logprobs.slice_request(
+                0
+            ).logprob_token_ids.tolist() == [[7]]
+        core._process_engine_step()
+        assert entered.wait(5)
+        if prefill == "hit":
+            assert aux.hits["r"] == 32
+        # Drain the scheduler's finished-id / worker metadata step; the
+        # retained terminal is still waiting for its owner.
+        while core.has_work():
+            core._process_engine_step()
+        while not core.output_queue.empty():
+            _, housekeeping = core.output_queue.get_nowait()
+            assert not housekeeping.outputs and not housekeeping.finished_requests
+        if mode == "abort":
+            assert core.pause_scheduler("abort", clear_cache=False) is None
+        elif mode == "cancel":
+            core.abort_requests(["r"])
+        release.set()
+        assert receipt(core.umbp_retention_control("end", address, 2)) == {
+            "status": "APPLIED"
+        }
+        if mode == "cancel":
+            listing = None
+        else:
+            _, batch = core.output_queue.get(timeout=5)
+            (out,) = batch.outputs
+            assert out.request_id == "r" and batch.finished_requests == {"r"}
+            if mode == "abort":
+                assert out.finish_reason == FinishReason.ABORT
+                assert out.new_token_ids == [] and batch.packed_logprobs is None
+                assert out.kv_transfer_params is None
+                if not expected:
+                    assert out.aux_objects is None
+            else:
+                assert out.finish_reason == FinishReason.LENGTH
+                assert out.new_token_ids == [7]
+                assert batch.packed_logprobs.slice_request(
+                    0
+                ).logprob_token_ids.tolist() == [[7]]
+                assert set(out.kv_transfer_params) == {"umbp_retention"}
+                assert out.kv_transfer_params["umbp_retention"]["status"] == "APPLIED"
+            listing = out.aux_objects
+        assert core.output_queue.empty()
+        assert _spans(listing or []) == expected
+        aux.pause()
+        for key, start, end in listing or []:
+            rows = read_aux_rows(aux.store, [key], "routed_experts", timeout_s=0)
+            assert rows[:, 0, 0].tolist() == list(range(start, end))
+        before = set(aux.client.objects)
+        assert before
+        releaser = AuxSampleReleaser(
+            aux.store, "job", "g/1", num_samples=2, num_shared_tokens=0
+        )
+        releaser.add("r", listing)
+        releaser.release("r")
+        assert set(aux.client.objects) == before - {key for key, _, _ in listing or []}
+        releaser.release("other")
+        assert aux.client.objects == {}
+    finally:
+        release.set()
+        aux.worker.close()
         scheduler.shutdown()
 
 

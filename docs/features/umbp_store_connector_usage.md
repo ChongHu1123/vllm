@@ -226,6 +226,14 @@ The same applies while a previous timed-out native call still occupies the lane.
 Retry the original generation when capacity is available. The explicit
 `retry_replace` budget is reserved for possibly committed owner calls
 and starts when the first RPC begins.
+
+If a forced pause aborts a terminal output while it waits for Replace, the
+client receives an empty token list and the auxiliary objects available before
+that step. An earlier prefill or prefix hit can already have complete objects.
+When the two possible outputs need different tail lengths, the object connector
+writes a separate tail so reading its key returns exactly the listed rows.
+The final sample release for the cache salt removes any unused tail.
+
 An admitted End fences later Replace operations for that instance. After an
 uncertain End, retry the same End revision. The adapter retains up to 32 such
 fences for the owner's maximum lease from completion of the native calls

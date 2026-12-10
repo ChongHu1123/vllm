@@ -194,7 +194,9 @@ class RetentionDelivery:
                             out.request_id,
                             [],
                             finish_reason=FinishReason.ABORT,
-                            aux_objects=out.aux_objects,
+                            aux_objects=(out.kv_transfer_params or {}).get(
+                                "_umbp_abort_aux_objects"
+                            ),
                         )
                     ]
                     item[1].packed_logprobs = None
@@ -296,6 +298,7 @@ class RetentionDelivery:
     @staticmethod
     def _set_receipt(out, receipt: Future) -> None:
         assert out.kv_transfer_params is not None
+        out.kv_transfer_params.pop("_umbp_abort_aux_objects", None)
         try:
             out.kv_transfer_params["umbp_retention"] = receipt.result()
         except Exception:

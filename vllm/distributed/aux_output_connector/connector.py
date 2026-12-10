@@ -7,7 +7,7 @@ from __future__ import annotations
 import uuid
 from abc import ABC, abstractmethod
 from collections import OrderedDict, defaultdict
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from itertools import chain, islice
 from typing import TYPE_CHECKING, Any
@@ -647,6 +647,38 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
         in_flight = request.num_in_flight_tokens - request.num_stale_output_tokens
         return request.num_computed_tokens - in_flight
 
+    def _finish_bounds(self, state: _ObjectRequest) -> tuple[int, int, bool]:
+        request = state.request
+        if state.running and (settled := self._settled(request)) >= state.written:
+            return settled, request.num_computed_tokens, True
+        if state.running or not state.in_worker:
+            # Recompute or cache reset: only completed blocks are available.
+            return state.written, state.written, False
+        # The preempted run still holds its computed rows.
+        return state.computed, min(state.computed, request.num_tokens - 1), True
+
+    def snapshot_abort_boundary(
+        self, request: Request
+    ) -> Callable[[], list[AuxObject] | None] | None:
+        """Capture the native abort boundary before processing a held step."""
+        state = self._requests.get(request.request_id)
+        if state is None:
+            return None
+        end, _, tail = self._finish_bounds(state)
+        end = min(end, request.num_tokens - 1)
+
+        def listing() -> list[AuxObject] | None:
+            # Called after ordinary finalization, before metadata reaches the
+            # worker. Reuse complete objects and write only a shorter tail.
+            normal = request.aux_objects
+            if not normal or end <= state.prompt_start:
+                return None
+            if normal[-1][2] <= end:
+                return normal
+            return self._end_run(state, end, 0, tail) or None
+
+        return listing
+
     def max_cache_hit(self, request: Request) -> int:
         return min(self._before_dropped(request), request.num_tokens - 1)
 
@@ -719,20 +751,7 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
             if state.running:
                 self._write_blocks(state, num_computed)
             return
-        tail = True
-        if state.running and self._settled(request) >= state.written:
-            end, limit = self._settled(request), num_computed
-        elif state.running or not state.in_worker:
-            # Its run holds no rows to list: a recompute of a failed load
-            # took it back below the blocks it wrote, or a prefix-cache reset
-            # dropped the run. It lists its written blocks.
-            end = limit = state.written
-            tail = False
-        else:
-            # Preempted: its run still holds the rows it computed, and rows
-            # computed over a draft it did not keep end before its last token.
-            end = state.computed
-            limit = min(state.computed, request.num_tokens - 1)
+        end, limit, tail = self._finish_bounds(state)
         listing = self._end_run(state, end, limit, tail)
         aborted = request.status == RequestStatus.FINISHED_ABORTED
         request.aux_objects = None if aborted and not listing else listing

@@ -4,6 +4,7 @@ import itertools
 import time
 from collections import defaultdict, deque
 from collections.abc import Iterable, Sequence
+from concurrent.futures import Future
 from dataclasses import replace
 from math import lcm
 from typing import Any
@@ -11,6 +12,7 @@ from typing import Any
 from vllm.compilation.cuda_graph import CUDAGraphStat
 from vllm.config import KVEventsConfig, VllmConfig
 from vllm.distributed.aux_output_connector.connector import (
+    ObjectAuxOutputSchedulerConnector,
     create_aux_output_scheduler_connector,
 )
 from vllm.distributed.ec_transfer.ec_connector.base import (
@@ -2569,7 +2571,18 @@ class Scheduler(SchedulerInterface):
             assert num_tokens_scheduled > 0
             request = self.requests.get(req_id)
             output_is_stale = False
+            abort_listing = None
             if request is not None:
+                if (
+                    request.kv_transfer_params
+                    and "umbp_retention" in request.kv_transfer_params
+                    and isinstance(
+                        self.aux_output_connector, ObjectAuxOutputSchedulerConnector
+                    )
+                ):
+                    abort_listing = self.aux_output_connector.snapshot_abort_boundary(
+                        request
+                    )
                 request.num_in_flight_tokens -= num_tokens_scheduled
                 # Drain any stale share (see _preempt_request) in lockstep.
                 if request.num_stale_output_tokens > 0:
@@ -2754,6 +2767,12 @@ class Scheduler(SchedulerInterface):
                 if finished:
                     kv_transfer_params, ec_transfer_params = self._free_request(request)
                     aux_objects = request.aux_objects
+                    if abort_listing is not None and aux_objects and kv_transfer_params:
+                        receipt = kv_transfer_params.get("umbp_retention")
+                        if isinstance(receipt, Future) and not receipt.done():
+                            kv_transfer_params["_umbp_abort_aux_objects"] = (
+                                abort_listing()
+                            )
                     if (
                         prefill_stats is not None
                         and kv_transfer_params is not None
